@@ -1,0 +1,188 @@
+// OUTLIER data model.
+// SQLite is used for zero-configuration local development; the schema is
+// portable to PostgreSQL by changing the datasource provider.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Player {
+  id          String                @id @default(uuid())
+  handle      String                @unique
+  displayName String
+  /// PLAYER | ADMIN. Admins can open the read-only scoring operations view.
+  role        String                @default("PLAYER")
+  createdAt   DateTime              @default(now())
+  submissions ChallengeSubmission[]
+  auditEvents AuditLog[]            @relation("AuditActor")
+}
+
+/// Append-only operator audit trail. Application code only inserts rows; it
+/// never updates or deletes them. `actorHandle` is captured at event time so
+/// the trail survives later renames or account deletion.
+model AuditLog {
+  id          String   @id @default(uuid())
+  actorId     String?
+  actor       Player?  @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  actorHandle String
+  /// Namespaced event name, e.g. "admin.scoring.view" or "admin.role.grant".
+  action      String
+  /// Optional subject, e.g. a date key or a player handle.
+  target      String?
+  /// JSON string with non-secret event context.
+  metadata    String?
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+}
+
+/// One shared challenge per game per UTC date. The compound unique key is the
+/// guard that prevents duplicate daily generation.
+model DailyChallenge {
+  id            String                @id @default(uuid())
+  /// VALORANT | CS2 | LOL | FOOTBALL
+  gameId        String
+  /// Normalised to 00:00:00 UTC of the challenge day.
+  challengeDate DateTime
+  questionCount Int                   @default(7)
+  /// OPEN | FINALIZED
+  status        String                @default("OPEN")
+  /// Deterministic generation seed: "<gameId>:<YYYY-MM-DD>".
+  seed          String
+  createdAt     DateTime              @default(now())
+  finalizedAt   DateTime?
+  questions     Question[]
+  submissions   ChallengeSubmission[]
+
+  @@unique([gameId, challengeDate])
+  @@index([challengeDate])
+  @@index([status, challengeDate])
+}
+
+model Question {
+  id                String                   @id @default(uuid())
+  challengeId       String
+  challenge         DailyChallenge           @relation(fields: [challengeId], references: [id], onDelete: Cascade)
+  /// Zero-based position in the challenge (0..6).
+  order             Int
+  prompt            String
+  category          String
+  /// HISTORICAL | MODERN | CURRENT
+  era               String
+  explanation       String
+  difficulty        String                   @default("MEDIUM")
+  acceptedAnswers   AcceptedAnswer[]
+  submissionAnswers SubmissionAnswer[]
+  snapshot          QuestionScoringSnapshot?
+
+  @@unique([challengeId, order])
+}
+
+/// One canonical answer in a question's closed accepted-answer registry.
+/// `priorShare` is the fixed historical share (0..1) used for provisional
+/// scoring and as the fallback when the live sample is too small.
+model AcceptedAnswer {
+  id                String             @id @default(uuid())
+  questionId        String
+  question          Question           @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  canonicalLabel    String
+  normalizedKey     String
+  priorShare        Float
+  aliases           AnswerAlias[]
+  submissionAnswers SubmissionAnswer[]
+
+  @@unique([questionId, normalizedKey])
+  @@index([questionId])
+}
+
+/// Approved spellings, nicknames and team-name variants. Matching is exact
+/// after Unicode/whitespace/case normalisation; there is no fuzzy matching.
+model AnswerAlias {
+  id               String         @id @default(uuid())
+  acceptedAnswerId String
+  acceptedAnswer   AcceptedAnswer @relation(fields: [acceptedAnswerId], references: [id], onDelete: Cascade)
+  alias            String
+  normalizedKey    String
+
+  @@unique([acceptedAnswerId, normalizedKey])
+  @@index([normalizedKey])
+}
+
+model ChallengeSubmission {
+  id                   String             @id @default(uuid())
+  playerId             String
+  player               Player             @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  challengeId          String
+  challenge            DailyChallenge     @relation(fields: [challengeId], references: [id], onDelete: Cascade)
+  /// IN_PROGRESS | COMPLETED
+  status               String             @default("IN_PROGRESS")
+  /// Sum of the fixed-prior (provisional) answer scores.
+  provisionalScore     Int                @default(0)
+  /// Sum of the final crowd-scored answers; null until the challenge is finalised.
+  finalScore           Int?
+  correctCount         Int                @default(0)
+  currentQuestionIndex Int                @default(0)
+  /// Server timestamp for the start of the current question. This is the only
+  /// clock that matters for the 30-second enforcement.
+  questionStartedAt    DateTime?
+  startedAt            DateTime           @default(now())
+  completedAt          DateTime?
+  scoringVersion       String             @default("rarity-v1")
+  answers              SubmissionAnswer[]
+
+  @@unique([playerId, challengeId])
+  @@index([challengeId, status, provisionalScore])
+  @@index([challengeId, status, finalScore])
+  @@index([playerId, status])
+}
+
+model SubmissionAnswer {
+  id                       String              @id @default(uuid())
+  submissionId             String
+  submission               ChallengeSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  questionId               String
+  question                 Question            @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  rawAnswer                String
+  normalizedAnswer         String?
+  acceptedAnswerId         String?
+  acceptedAnswer           AcceptedAnswer?     @relation(fields: [acceptedAnswerId], references: [id], onDelete: SetNull)
+  isCorrect                Boolean
+  timedOut                 Boolean             @default(false)
+  elapsedMs                Int
+  /// Score shown during the open window, based on the fixed historical crowd.
+  provisionalPoints        Int
+  provisionalPopularityPct Float
+  /// Populated once the challenge is finalised.
+  finalPoints              Int?
+  finalPopularityPct       Float?
+  popularityCount          Int?
+  answeredAt               DateTime            @default(now())
+
+  @@unique([submissionId, questionId])
+  @@index([submissionId])
+  @@index([questionId, isCorrect])
+}
+
+/// Immutable per-question crowd distribution. A question can have exactly one
+/// snapshot; finalisation is idempotent and never rewrites an existing one.
+model QuestionScoringSnapshot {
+  id             String   @id @default(uuid())
+  questionId     String   @unique
+  question       Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  /// LIVE | PRIOR
+  source         String
+  totalValid     Int
+  /// JSON: [{ acceptedAnswerId, canonicalLabel, count, popularityPct, points }]
+  distribution   String
+  scoringVersion String
+  finalizedAt    DateTime @default(now())
+
+  @@index([source])
+}

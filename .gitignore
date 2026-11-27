@@ -1,0 +1,21 @@
+node_modules/
+.next/
+out/
+build/
+coverage/
+
+# Local environment (commit .env.example instead)
+.env
+.env.local
+.env.*.local
+
+# SQLite databases and artifacts
+prisma/*.db
+prisma/*.db-journal
+prisma/*.db-wal
+prisma/*.db-shm
+
+*.tsbuildinfo
+next-env.d.ts
+.DS_Store
+*.log
